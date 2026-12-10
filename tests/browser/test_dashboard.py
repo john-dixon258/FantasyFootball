@@ -32,11 +32,40 @@ def two_players():
 
 
 class DashboardBrowserTests(unittest.TestCase):
-    def add_article(self):
+    def answer_service(self, ready=True):
+        patcher = patch.object(api, "generation_status", return_value={
+            "provider": "openai", "model": "gpt-6-luna", "configured": ready,
+            "sdk_installed": True, "ready": ready, "shares_evidence": True,
+            "message": "GPT-6 Luna is ready." if ready else "Configure the answer service on the Python server; local preview remains available."})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def answer_result(self):
+        response = self.page.request.post(f"{self.url}/research/evidence", data={
+            "question": "Any updates on Alex Example?", "mode": "keyword", "source": "articles"})
+        self.assertEqual(response.status, 200)
+        bundle = response.json()
+        # Deliberately differ from a prior preview to verify the returned context is rendered.
+        bundle["players"][0]["stats"]["total_points"] = 987
+        return {
+            "status": "answered", "claims": [{
+                "text": 'Alex Example has a saved training update. <img src=x onerror="window.answerExecuted=true">',
+                "citation_ids": ["P1", "S1"]}],
+            "limitations": ["Saved sources are not a live fitness check."],
+            "citations": [
+                {"citation_id": "P1", "title": "Alex Example", "source_name": "Saved FPL snapshot",
+                 "source_url": "https://untrusted.example/ignored-model-link", "kind": "player_snapshot"},
+                {"citation_id": "S1", "title": "Training update", "source_name": "Example FC",
+                 "source_url": "https://untrusted.example/ignored-model-link", "kind": "passage"}],
+            "evidence": bundle, "provider": "openai", "model": "gpt-6-luna",
+            "usage": {"input_tokens": 150, "output_tokens": 40, "total_tokens": 190},
+            "generated_at": "2026-12-10T12:00:00Z"}
+
+    def add_article(self, text=None):
         directory = self.directory / "articles"
         directory.mkdir(exist_ok=True)
         (directory / "example.json").write_text(json.dumps([{
-            "document_id": "club-training", "title": "Alex Example training", "text": "Alex Example has completed full training and is available for selection.",
+            "document_id": "club-training", "title": "Alex Example training", "text": text or "Alex Example has completed full training and is available for selection.",
             "source_name": "Example FC", "source_url": "https://example.org/news/training", "published_at": "2026-12-10T10:00:00Z"}]), encoding="utf-8")
 
     def test_research_reads_saved_articles_and_preserves_source_filters_in_url(self):
@@ -51,6 +80,213 @@ class DashboardBrowserTests(unittest.TestCase):
         expect(self.page.locator(".evidence-source a")).to_have_attribute("href", "https://example.org/news/training")
         self.assertIn("research_source=articles", self.page.url)
         expect(self.page.locator("#research-result-summary")).to_contain_text("keyword")
+
+    def test_evidence_preview_combines_snapshot_fixtures_and_escaped_cited_passages(self):
+        self.add_article('Alex Example has completed full training. <img src=x onerror="window.articleExecuted=true">')
+        self.open()
+        self.page.locator("#nav-research").click()
+        self.page.locator("#research-query").fill("Any updates on Alex Example?")
+        self.page.locator("#research-mode").select_option("keyword")
+        self.page.locator("#research-source").select_option("articles")
+        self.page.locator("#preview-evidence").click()
+        expect(self.page.locator("#evidence-preview")).to_be_visible()
+        expect(self.page.locator("#evidence-preview-status")).to_contain_text("No model was called")
+        expect(self.page.locator("#evidence-preview-dataset")).to_contain_text("Freshness unverified")
+        expect(self.page.locator(".bundle-player-heading")).to_contain_text("[P1]")
+        expect(self.page.locator(".bundle-player-heading")).to_contain_text("Alex Example")
+        expect(self.page.locator(".bundle-availability")).to_contain_text("playing chance: 0%")
+        expect(self.page.locator(".bundle-fixtures")).to_contain_text("Sample United")
+        expect(self.page.locator(".bundle-passage .evidence-reference")).to_have_text("[S1]")
+        expect(self.page.locator(".bundle-passage .evidence-source a")).to_have_attribute("href", "https://example.org/news/training")
+        expect(self.page.locator(".bundle-passage .evidence-text")).to_contain_text("<img src=x")
+        expect(self.page.locator(".bundle-passage img")).to_have_count(0)
+        self.assertFalse(self.page.evaluate("Boolean(window.articleExecuted)"))
+        bundle = json.loads(self.page.locator("#evidence-preview-json").text_content())
+        self.assertEqual(bundle["schema_version"], "1")
+        self.assertEqual(bundle["players"][0]["player_id"], 1)
+        self.assertEqual(bundle["players"][0]["stats"]["total_points"], 100)
+        self.assertEqual(bundle["passages"][0]["source_document_id"], "club-training")
+        self.assertEqual(bundle["retrieval"]["filters"]["source"], "articles")
+        self.page.locator(".bundle-payload summary").click()
+        expect(self.page.locator("#evidence-preview-json")).to_be_visible()
+        self.page.screenshot(path=".cache/evidence-preview-desktop.png", full_page=True)
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), 391)
+        self.page.screenshot(path=".cache/evidence-preview-mobile.png", full_page=True)
+
+    def test_evidence_preview_clears_when_question_or_any_research_filter_changes(self):
+        self.add_article()
+        self.open()
+        self.page.locator("#nav-research").click()
+        self.page.locator("#research-query").fill("Any updates on Alex Example?")
+        self.page.locator("#research-mode").select_option("keyword")
+        self.page.locator("#preview-evidence").click()
+        expect(self.page.locator("#evidence-preview")).to_be_visible()
+        self.page.locator("#research-query").fill("Alex Example availability")
+        expect(self.page.locator("#evidence-preview")).to_be_hidden()
+        expect(self.page.locator("#evidence-preview-json")).to_be_empty()
+        for selector, value in [("research-source", "articles"), ("research-days", "7"),
+                                ("research-club", "1"), ("research-scope", "all"),
+                                ("research-limit", "3"), ("research-mode", "auto")]:
+            with self.subTest(filter=selector):
+                self.page.locator("#preview-evidence").click()
+                expect(self.page.locator("#evidence-preview")).to_be_visible()
+                self.page.locator(f"#{selector}").select_option(value)
+                expect(self.page.locator("#evidence-preview")).to_be_hidden()
+                expect(self.page.locator("#evidence-preview-json")).to_be_empty()
+
+    def test_evidence_preview_failure_keeps_the_action_available(self):
+        self.open()
+        self.page.locator("#nav-research").click()
+        self.page.locator("#research-query").fill("Alex Example")
+        self.page.route("**/research/evidence", lambda route: route.fulfill(
+            status=503, content_type="application/json", body=json.dumps({"detail": "Fictional offline snapshot"})))
+        self.page.locator("#preview-evidence").click()
+        expect(self.page.locator("#evidence-preview-status")).to_have_text("Fictional offline snapshot")
+        expect(self.page.locator("#preview-evidence")).to_be_enabled()
+        expect(self.page.locator("#evidence-preview")).to_be_hidden()
+
+    def test_changing_question_aborts_an_in_flight_evidence_preview(self):
+        self.open()
+        self.page.locator("#nav-research").click()
+        self.page.locator("#research-query").fill("Alex Example")
+        pending = []
+        self.page.route("**/research/evidence", lambda route: pending.append(route))
+        self.page.locator("#preview-evidence").click()
+        expect(self.page.locator("#evidence-preview-status")).to_contain_text("Preparing")
+        with self.page.expect_event("requestfailed", predicate=lambda request: request.url.endswith("/research/evidence")):
+            self.page.locator("#research-query").fill("Jamie Sample")
+        self.assertEqual(len(pending), 1)
+        expect(self.page.locator("#evidence-preview")).to_be_hidden()
+        expect(self.page.locator("#evidence-preview-json")).to_be_empty()
+        expect(self.page.locator("#preview-evidence")).to_be_enabled()
+
+    def test_answer_requires_an_explicit_click_and_links_to_exact_escaped_evidence(self):
+        self.add_article()
+        self.answer_service()
+        with patch.object(api, "generate_grounded_answer") as generate:
+            self.page.goto(f"{self.url}/?view=research&question=Alex%20Example&research_mode=keyword")
+            expect(self.page.locator("#answer-service-status")).to_have_text("GPT-6 Luna is ready.")
+            result = self.answer_result()
+            generate.return_value = result
+            expect(self.page.locator("#research-results .evidence-card")).to_have_count(2)
+            self.page.locator("#research-source").select_option("articles")
+            expect(self.page.locator("#research-results .evidence-card")).to_have_count(1)
+            self.page.locator("#preview-evidence").click()
+            expect(self.page.locator("#evidence-preview")).to_be_visible()
+            generate.assert_not_called()
+            expect(self.page.locator("#answer-disclosure")).to_contain_text("OpenAI")
+            self.page.locator("#generate-answer").click()
+            expect(self.page.locator("#research-answer")).to_be_visible()
+            generate.assert_called_once()
+            expect(self.page.locator("#answer-claims")).to_contain_text("<img src=x")
+            expect(self.page.locator("#answer-claims img")).to_have_count(0)
+            self.assertFalse(self.page.evaluate("Boolean(window.answerExecuted)"))
+            expect(self.page.locator("#answer-claims a")).to_have_count(2)
+            expect(self.page.locator("#answer-claims a").first).to_have_attribute("href", "#bundle-citation-P1")
+            expect(self.page.locator("#answer-claims a").nth(1)).to_have_attribute("href", "#bundle-citation-S1")
+            expect(self.page.locator("#answer-metadata")).to_contain_text("150 input / 40 output / 190 total")
+            self.assertEqual(json.loads(self.page.locator("#evidence-preview-json").text_content()), result["evidence"])
+            expect(self.page.locator(".bundle-stats")).to_contain_text("987")
+            self.page.locator("#answer-claims a").nth(1).click()
+            expect(self.page.locator("#bundle-citation-S1")).to_be_focused()
+            self.page.set_viewport_size({"width": 390, "height": 844})
+            self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), 391)
+            self.page.screenshot(path=".cache/grounded-answer-mobile.png", full_page=True)
+            self.page.locator("#research-source").select_option("all")
+            expect(self.page.locator("#research-answer")).to_be_hidden()
+            expect(self.page.locator("#answer-claims")).to_be_empty()
+            generate.assert_called_once()
+
+    def test_unconfigured_answer_service_keeps_local_preview_available(self):
+        self.answer_service(ready=False)
+        self.open()
+        self.page.locator("#nav-research").click()
+        self.page.locator("#research-query").fill("Alex Example")
+        expect(self.page.locator("#answer-service-status")).to_contain_text("Configure the answer service")
+        expect(self.page.locator("#generate-answer")).to_be_disabled()
+        self.page.locator("#preview-evidence").click()
+        expect(self.page.locator("#evidence-preview")).to_be_visible()
+
+    def test_research_download_keeps_exact_evidence_local_and_clears_stale_exports(self):
+        self.add_article()
+        self.answer_service()
+        self.open()
+        self.page.locator("#nav-research").click()
+        result = self.answer_result()
+        title = '<img src=x onerror="window.exportExecuted=true">'
+        result["evidence"]["passages"][0]["title"] = title
+        no_model = {**result, "status": "insufficient_evidence", "claims": [], "citations": [],
+                    "provider": None, "model": None, "usage": None,
+                    "evidence": {**result["evidence"], "question": "Any updates on Unknown Person?",
+                                 "status": "insufficient_evidence", "players": [], "passages": []}}
+        self.page.evaluate("""() => {
+            window.exportUrls = {created: [], revoked: []};
+            const create = URL.createObjectURL.bind(URL);
+            const revoke = URL.revokeObjectURL.bind(URL);
+            URL.createObjectURL = (blob) => { const url = create(blob); window.exportUrls.created.push(url); return url; };
+            URL.revokeObjectURL = (url) => { window.exportUrls.revoked.push(url); revoke(url); };
+        }""")
+        with patch.object(api, "generate_grounded_answer") as generate:
+            for number, answer in enumerate([result, no_model], 1):
+                with self.subTest(status=answer["status"]):
+                    self.page.locator("#research-query").fill(answer["evidence"]["question"])
+                    generate.return_value = answer
+                    self.page.locator("#generate-answer").click()
+                    expect(self.page.locator("#download-research")).to_be_enabled()
+                    self.assertEqual(self.page.evaluate("window.exportUrls.created.length"), number - 1)
+                    with self.page.expect_download() as download_info:
+                        self.page.locator("#download-research").click()
+                    download = download_info.value
+                    self.assertEqual(download.suggested_filename, "touchline-research.json")
+                    raw = Path(download.path()).read_text(encoding="utf-8")
+                    record = json.loads(raw)
+                    self.assertEqual(set(record), {"schema_version", "exported_at", "question", "answer", "review"})
+                    self.assertEqual(record["schema_version"], "1")
+                    self.assertTrue(record["exported_at"].endswith("Z"))
+                    self.assertEqual(record["question"], answer["evidence"]["question"])
+                    self.assertEqual(record["answer"], answer)
+                    self.assertEqual(record["review"], {"rating": "unreviewed", "supported_claims": [], "notes": ""})
+                    self.assertNotIn("OPENAI_API_KEY", raw)
+                    self.assertNotIn('"source_file"', raw)
+                    if number == 1:
+                        self.assertEqual(record["answer"]["evidence"]["passages"][0]["title"], title)
+                    expect(self.page.locator(".bundle-passage img")).to_have_count(0)
+                    self.assertFalse(self.page.evaluate("Boolean(window.exportExecuted)"))
+                    self.page.wait_for_function("window.exportUrls.created.length === window.exportUrls.revoked.length")
+                    self.assertEqual(generate.call_count, number, "Downloading must not ask the provider for another answer")
+                    self.page.locator("#research-query").fill("A changed question")
+                    expect(self.page.locator("#download-research")).to_be_disabled()
+                    expect(self.page.locator("#download-research")).to_be_hidden()
+                    expect(self.page.locator("#research-export-status")).to_be_empty()
+
+    def test_answer_failure_recovers_without_retry_and_question_change_cancels_request(self):
+        self.answer_service()
+        self.open()
+        self.page.locator("#nav-research").click()
+        self.page.locator("#research-query").fill("Alex Example")
+        expect(self.page.locator("#generate-answer")).to_be_enabled()
+        failed = []
+
+        def unavailable(route):
+            failed.append(route.request)
+            route.fulfill(status=503, content_type="application/json", body=json.dumps({"detail": "Fictional answer provider unavailable"}))
+
+        self.page.route("**/research/answer", unavailable)
+        self.page.locator("#generate-answer").click()
+        expect(self.page.locator("#answer-request-status")).to_have_text("Fictional answer provider unavailable")
+        expect(self.page.locator("#generate-answer")).to_be_enabled()
+        self.assertEqual(len(failed), 1)
+        self.page.unroute("**/research/answer", unavailable)
+        pending = []
+        self.page.route("**/research/answer", lambda route: pending.append(route))
+        self.page.locator("#generate-answer").click()
+        expect(self.page.locator("#answer-request-status")).to_contain_text("asking OpenAI")
+        with self.page.expect_event("requestfailed", predicate=lambda request: request.url.endswith("/research/answer")):
+            self.page.locator("#research-query").fill("Jamie Sample")
+        self.assertEqual(len(pending), 1)
+        expect(self.page.locator("#research-answer")).to_be_hidden()
+        expect(self.page.locator("#generate-answer")).to_be_enabled()
 
     @unittest.skipUnless(importlib.util.find_spec("numpy") and importlib.util.find_spec("fastembed"), "Install semantic extra for browser vector checks")
     def test_research_builds_an_index_and_runs_semantic_search(self):
@@ -112,6 +348,9 @@ class DashboardBrowserTests(unittest.TestCase):
                           return_value=frozenset({"any", "updates", "on", "is", "the", "a", "for", "has", "what", "are"}))
         stopwords.start()
         self.addCleanup(stopwords.stop)
+        no_paid_calls = patch.object(api, "generate_grounded_answer", side_effect=AssertionError("Browser tests must mock answer generation"))
+        no_paid_calls.start()
+        self.addCleanup(no_paid_calls.stop)
         self.context = self.browser.new_context(viewport={"width": 1440, "height": 1000})
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()

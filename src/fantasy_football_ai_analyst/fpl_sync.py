@@ -95,12 +95,20 @@ def _pointer(players_file: Path, fixtures_file: Path) -> SnapshotPointer | None:
 
 def resolve_snapshot_paths(players_file: str | Path, fixtures_file: str | Path) -> tuple[Path, Path]:
     """Resolve the pointer once for a consistent pair; support manual exports too."""
+    players_path, fixtures_path, _ = resolve_snapshot_inputs(players_file, fixtures_file)
+    return players_path, fixtures_path
+
+
+def resolve_snapshot_inputs(
+    players_file: str | Path, fixtures_file: str | Path
+) -> tuple[Path, Path, datetime | None]:
+    """Pin files and their actual fetch time together before reading any content."""
     players_file, fixtures_file = Path(players_file), Path(fixtures_file)
     pointer = _pointer(players_file, fixtures_file)
     if pointer is None:
-        return players_file, fixtures_file
+        return players_file, fixtures_file, None
     directory = players_file.parent / "snapshots" / pointer.generation
-    return directory / "bootstrap.json", directory / "fixtures.json"
+    return directory / "bootstrap.json", directory / "fixtures.json", pointer.fetched_at
 
 
 def _validate_candidate(bootstrap: dict, fixtures: list, players_path: Path, fixtures_path: Path) -> tuple[int, int]:
@@ -181,15 +189,13 @@ def refresh_fpl_data(players_file: str | Path, fixtures_file: str | Path) -> dic
     return report
 
 
-def dataset_summary(players_file: str | Path, fixtures_file: str | Path, *, now: datetime | None = None) -> dict:
+def dataset_summary(
+    players_file: str | Path, fixtures_file: str | Path, *, now: datetime | None = None,
+    snapshot: tuple[Path, Path, datetime | None] | None = None,
+) -> dict:
     """Distinguish a verified fetch time from the save time of a manual export."""
     players_file, fixtures_file = Path(players_file), Path(fixtures_file)
-    pointer = _pointer(players_file, fixtures_file)
-    if pointer is not None:
-        directory = players_file.parent / "snapshots" / pointer.generation
-        players_path, fixtures_path = directory / "bootstrap.json", directory / "fixtures.json"
-    else:
-        players_path, fixtures_path = players_file, fixtures_file
+    players_path, fixtures_path, fetched_at = snapshot or resolve_snapshot_inputs(players_file, fixtures_file)
     players, teams = load_players(players_path)
     fixtures = load_fixtures(fixtures_path)
     payload = json.loads(players_path.read_text(encoding="utf-8-sig"))
@@ -199,7 +205,6 @@ def dataset_summary(players_file: str | Path, fixtures_file: str | Path, *, now:
     current = next((event for event in events if isinstance(event, dict) and event.get("is_current") is True), None)
     upcoming = next((event for event in events if isinstance(event, dict) and event.get("is_next") is True), None)
     warnings = []
-    fetched_at = pointer.fetched_at if pointer else None
     now = now or datetime.now(timezone.utc)
     freshness = "unknown"
     if fetched_at is None:

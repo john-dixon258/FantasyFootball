@@ -236,7 +236,7 @@ class ApiTests(unittest.TestCase):
     def test_docs_and_openapi_describe_the_endpoints(self) -> None:
         self.assertEqual(self.client.get("/docs").status_code, 200)
         schema = self.client.get("/openapi.json").json()
-        self.assertEqual(set(schema["paths"]), {"/health", "/players", "/compare", "/teams", "/dataset", "/knowledge/search", "/knowledge/index", "/dataset/refresh", "/teams/{team_id}/outlook"})
+        self.assertEqual(set(schema["paths"]), {"/health", "/players", "/compare", "/teams", "/dataset", "/knowledge/search", "/knowledge/index", "/dataset/refresh", "/teams/{team_id}/outlook", "/research/evidence", "/research/status", "/research/answer"})
         self.assertIn("PlayerResponse", schema["components"]["schemas"])
 
     def test_dashboard_and_assets_work_without_snapshot_files(self) -> None:

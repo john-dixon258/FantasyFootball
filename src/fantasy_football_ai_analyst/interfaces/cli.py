@@ -15,7 +15,9 @@ from fantasy_football_ai_analyst.analysis import (
     resolve_team_filter,
     shortlist_players,
 )
+from fantasy_football_ai_analyst.answers import generate_grounded_answer
 from fantasy_football_ai_analyst.data import load_fixtures, load_players
+from fantasy_football_ai_analyst.evidence import prepare_evidence
 from fantasy_football_ai_analyst.fpl_sync import dataset_summary, refresh_fpl_data, resolve_snapshot_paths
 from fantasy_football_ai_analyst.player import POSITIONS, Player
 from fantasy_football_ai_analyst.research import article_paths, load_research_corpus, retrieve
@@ -71,6 +73,20 @@ def _build_parser() -> argparse.ArgumentParser:
     search_command.add_argument("--player-id", type=int)
     search_command.add_argument("--club-id", type=int)
     search_command.add_argument("--since", type=date.fromisoformat, help="Only explicitly dated evidence on/after YYYY-MM-DD.")
+
+    for name, description in (
+        ("evidence", "Preview the local statistics and sourced passages for an answer, as JSON."),
+        ("answer", "Send selected evidence to the configured hosted model for a cited answer, as JSON."),
+    ):
+        research_command = commands.add_parser(name, help=description)
+        research_command.add_argument("question", help="The question to prepare evidence for.")
+        research_command.add_argument("--player-id", type=int, action="append", default=[], help="Select a player by ID; repeat for a comparison (maximum two).")
+        research_command.add_argument("--limit", type=int, default=5, help="Maximum evidence passages, 1-10 (default: 5).")
+        research_command.add_argument("--mode", choices=("auto", "keyword", "semantic", "hybrid"), default="auto")
+        research_command.add_argument("--source", choices=("all", "articles", "fpl_news", "methodology"), default="all")
+        research_command.add_argument("--scope", choices=("first_team", "all"), default="first_team")
+        research_command.add_argument("--club-id", type=int)
+        research_command.add_argument("--since", type=date.fromisoformat, help="Only explicitly dated evidence on/after YYYY-MM-DD.")
 
     if local_commands is not None:
         local_commands.register_commands(commands)
@@ -240,6 +256,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Matched words: {', '.join(result['matched_words'])}\n")
             for warning in outcome["warnings"]:
                 print(f"Warning: {warning}")
+            return 0
+
+        if arguments.command in {"evidence", "answer"}:
+            bundle = prepare_evidence(
+                arguments.question,
+                players_file=PLAYER_DATA_FILE,
+                fixtures_file=FIXTURE_DATA_FILE,
+                notes_file=KNOWLEDGE_NOTES_FILE if KNOWLEDGE_NOTES_FILE.exists() else None,
+                article_files=article_paths(ARTICLE_DIRECTORY, FANTASY_ARTICLES_FILE),
+                index_directory=KNOWLEDGE_INDEX_DIRECTORY,
+                player_ids=arguments.player_id,
+                mode=arguments.mode,
+                limit=arguments.limit,
+                club_id=arguments.club_id,
+                since=arguments.since,
+                source=arguments.source,
+                scope=arguments.scope,
+            )
+            outcome = generate_grounded_answer(bundle) if arguments.command == "answer" else bundle
+            print(json.dumps(outcome, indent=2, ensure_ascii=False))
             return 0
 
         if arguments.demo:

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from fantasy_football_ai_analyst.analysis import (
     add_next_opponent,
@@ -21,7 +21,14 @@ from fantasy_football_ai_analyst.analysis import (
     resolve_team_filter,
     shortlist_players,
 )
+from fantasy_football_ai_analyst.answers import (
+    AnswerBusyError,
+    AnswerError,
+    generate_grounded_answer,
+    generation_status,
+)
 from fantasy_football_ai_analyst.data import load_fixtures, load_players
+from fantasy_football_ai_analyst.evidence import EvidenceInputError, prepare_evidence
 from fantasy_football_ai_analyst.player import Player
 from fantasy_football_ai_analyst.fpl_sync import dataset_summary, refresh_fpl_data, resolve_snapshot_paths
 from fantasy_football_ai_analyst.research import article_paths, load_research_corpus, retrieve
@@ -176,6 +183,82 @@ class KnowledgeResults(BaseModel):
     warnings: list[str]
 
 
+class ResearchEvidenceRequest(BaseModel):
+    """Validated browser input for a local, inspectable model context."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=400, pattern=r"\S")
+    player_ids: list[Annotated[int, Field(gt=0, strict=True)]] = Field(default_factory=list, max_length=2)
+    mode: Literal["auto", "keyword", "semantic", "hybrid"] = "auto"
+    limit: int = Field(default=5, ge=1, le=10)
+    club_id: int | None = Field(default=None, gt=0)
+    since: date | None = None
+    source: Literal["all", "articles", "fpl_news", "methodology"] = "all"
+    scope: Literal["first_team", "all"] = "first_team"
+
+    @field_validator("player_ids")
+    @classmethod
+    def unique_players(cls, value: list[int]) -> list[int]:
+        if len(set(value)) != len(value):
+            raise ValueError("Choose each player only once.")
+        return value
+
+
+class PreparedEvidenceResponse(BaseModel):
+    schema_version: Literal["1"]
+    question: str
+    prepared_at: datetime
+    status: Literal["ready", "needs_clarification", "insufficient_evidence"]
+    dataset: dict
+    players: list[dict]
+    passages: list[dict]
+    retrieval: dict
+    warnings: list[str]
+    limitations: list[str]
+
+
+class GenerationStatusResponse(BaseModel):
+    provider: Literal["openai"]
+    model: str
+    configured: bool
+    sdk_installed: bool
+    ready: bool
+    message: str
+    shares_evidence: Literal[True]
+
+
+class GroundedClaimResponse(BaseModel):
+    text: str
+    citation_ids: list[str]
+
+
+class AnswerCitationResponse(BaseModel):
+    citation_id: str
+    title: str
+    source_name: str
+    source_url: str | None
+    kind: Literal["player_snapshot", "passage"]
+
+
+class TokenUsageResponse(BaseModel):
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
+class GroundedAnswerResponse(BaseModel):
+    status: Literal["answered", "insufficient_evidence", "needs_clarification"]
+    claims: list[GroundedClaimResponse]
+    limitations: list[str]
+    citations: list[AnswerCitationResponse]
+    evidence: PreparedEvidenceResponse
+    provider: Literal["openai"] | None
+    model: str | None
+    usage: TokenUsageResponse | None
+    generated_at: datetime
+
+
 def get_data(request: Request) -> tuple[list[Player], list[dict], dict[int, str]]:
     """Read once per request so replacing a snapshot needs no server restart."""
     try:
@@ -269,6 +352,72 @@ def _require_same_origin(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Invalid request origin.") from error
     if source.netloc.casefold() != request.url.netloc.casefold() or source.scheme != request.url.scheme:
         raise HTTPException(status_code=403, detail="This action must be requested from the application's origin.")
+
+
+@app.post(
+    "/research/evidence", response_model=PreparedEvidenceResponse,
+    responses={422: {"description": "Invalid question, player selection or filters"},
+               503: {"description": "Saved evidence or local retrieval is unavailable"}},
+)
+def prepare_research_evidence(request: Request, inputs: ResearchEvidenceRequest) -> PreparedEvidenceResponse:
+    """Preview the statistics and sourced passages; no LLM or provider is called."""
+    _require_same_origin(request)
+    return PreparedEvidenceResponse.model_validate(_prepare_research_bundle(inputs))
+
+
+def _prepare_research_bundle(inputs: ResearchEvidenceRequest) -> dict:
+    """Both preview and answer actions prepare evidence from server-owned paths."""
+    try:
+        bundle = prepare_evidence(
+            inputs.question,
+            players_file=PLAYER_DATA_FILE,
+            fixtures_file=FIXTURE_DATA_FILE,
+            notes_file=KNOWLEDGE_NOTES_FILE if KNOWLEDGE_NOTES_FILE.exists() else None,
+            article_files=article_paths(ARTICLE_DIRECTORY, FANTASY_ARTICLES_FILE),
+            index_directory=KNOWLEDGE_INDEX_DIRECTORY,
+            player_ids=inputs.player_ids,
+            mode=inputs.mode,
+            limit=inputs.limit,
+            club_id=inputs.club_id,
+            since=inputs.since,
+            source=inputs.source,
+            scope=inputs.scope,
+        )
+    except EvidenceInputError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except (OSError, ValueError) as error:
+        logger.error("Cannot prepare research evidence: %s", error)
+        raise HTTPException(
+            status_code=503,
+            detail="Saved evidence is unavailable. Check the local data, retrieval settings and server log.",
+        ) from error
+    return bundle
+
+
+@app.get("/research/status", response_model=GenerationStatusResponse)
+def research_generation_status() -> GenerationStatusResponse:
+    """Report local configuration without contacting a provider or returning keys."""
+    return GenerationStatusResponse.model_validate(generation_status())
+
+
+@app.post(
+    "/research/answer", response_model=GroundedAnswerResponse,
+    responses={409: {"description": "Another answer is being generated"},
+               422: {"description": "Invalid question, player selection or filters"},
+               503: {"description": "Evidence or answer generation is unavailable"}},
+)
+def answer_research_question(request: Request, inputs: ResearchEvidenceRequest) -> GroundedAnswerResponse:
+    """Generate only on this explicit action, using freshly prepared local evidence."""
+    _require_same_origin(request)
+    bundle = _prepare_research_bundle(inputs)
+    try:
+        answer = generate_grounded_answer(bundle)
+    except AnswerBusyError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except AnswerError as error:
+        logger.warning("Grounded answer unavailable: %s", error)
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return GroundedAnswerResponse.model_validate(answer)
 
 
 @app.post("/knowledge/index")
