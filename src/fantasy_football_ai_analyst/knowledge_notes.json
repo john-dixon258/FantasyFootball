@@ -40,5 +40,12 @@
     "text": "Total points, goals, assists, points per million, and points per 90 describe recorded performance. They are not forecasts of future points or guaranteed returns. Future player-point predictions require a separate baseline or model evaluated on later gameweeks using only information available before each prediction. Retrieved news and an LLM explanation cannot replace that evaluation.",
     "source_name": "Touchline methodology",
     "source_file": "README.md"
+  },
+  {
+    "document_id": "guide-expected-stats",
+    "title": "Expected goals, expected assists and xGI per 90",
+    "text": "Expected goals (xG) describe the quality of chances in recorded matches, while expected assists (xA) describe the chances created. FPL supplies these statistics. Expected goal involvements (xGI) combine expected goals and expected assists. Touchline calculates xGI per 90 by multiplying the source expected goal involvements by 90 and dividing by recorded minutes. Zero or unknown minutes make the rate unavailable. These are descriptive performance metrics; they are not a forecast of next-gameweek FPL points. A small playing-time sample can produce a misleading rate. FPL form and points per game are source-supplied summary statistics.",
+    "source_name": "Touchline methodology",
+    "source_file": "README.md"
   }
 ]

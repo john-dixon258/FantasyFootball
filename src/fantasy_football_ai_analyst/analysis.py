@@ -7,7 +7,7 @@ from datetime import datetime
 from fantasy_football_ai_analyst.player import POSITIONS, Player
 
 
-SORT_OPTIONS = ("points", "price", "points-per-million", "points-per-90")
+SORT_OPTIONS = ("points", "price", "points-per-million", "points-per-90", "form", "points-per-game", "expected-involvements-per-90")
 
 
 def find_players(
@@ -69,6 +69,7 @@ def shortlist_players(
     sort_by: str = "points",
     limit: int | None = None,
     team: str | None = None,
+    availability: str | None = None,
 ) -> list[Player]:
     """Filter, then rank descending (price ascending); break ties by name and ID.
 
@@ -77,6 +78,8 @@ def shortlist_players(
     Team names match without case sensitivity; surrounding input spaces are ignored.
     Team names absent from the full input dataset leave the team filter unapplied.
     """
+    if availability not in {None, "available", "flagged", "unknown"}:
+        raise ValueError("Availability must be available, flagged or unknown.")
     if position is not None:
         position = position.upper()
         if position not in POSITIONS.values():
@@ -95,6 +98,10 @@ def shortlist_players(
         player
         for player in players
         if (position is None or player.position == position)
+        and (availability is None
+             or (availability == "available" and player.status == "a")
+             or (availability == "flagged" and player.status not in {None, "a"})
+             or (availability == "unknown" and player.status is None))
         and (max_price is None or player.price <= max_price)
         and (min_minutes == 0 or (player.minutes is not None and player.minutes >= min_minutes))
         and (
@@ -109,6 +116,9 @@ def shortlist_players(
             "price": player.price,
             "points-per-million": player.points_per_million,
             "points-per-90": player.points_per_90,
+            "form": player.form,
+            "points-per-game": player.points_per_game,
+            "expected-involvements-per-90": player.expected_involvements_per_90,
         }
         value = metrics[sort_by]
         if value is None:
@@ -119,7 +129,7 @@ def shortlist_players(
     return sorted(selected, key=ranking_key)[:limit]
 
 
-def upcoming_fixtures_for_team(fixtures, team_id):
+def upcoming_fixtures_for_team(fixtures: list[dict], team_id: int) -> list[dict]:
     upcoming = []
 
     for fixture in fixtures:
@@ -136,7 +146,17 @@ def upcoming_fixtures_for_team(fixtures, team_id):
         ),
     )
 
-def add_next_opponent(player, fixtures, team_names):
+def fixture_details(fixture: dict, team_id: int, team_names: dict[int, str]) -> dict:
+    """Present a fixture from one team's perspective without changing the source."""
+    is_home = fixture["team_h"] == team_id
+    opponent_id = fixture["team_a"] if is_home else fixture["team_h"]
+    return {"fixture_id": fixture.get("id"), "event": fixture.get("event"),
+            "opponent_id": opponent_id, "opponent_name": team_names.get(opponent_id),
+            "is_home": is_home, "kickoff_time": fixture.get("kickoff_time"),
+            "difficulty": fixture.get("team_h_difficulty" if is_home else "team_a_difficulty")}
+
+
+def add_next_opponent(player: Player, fixtures: list[dict], team_names: dict[int, str]) -> Player:
     matches = upcoming_fixtures_for_team(fixtures, player.team_id)
     opponent_name = None
 
@@ -150,4 +170,26 @@ def add_next_opponent(player, fixtures, team_names):
 
         opponent_name = team_names.get(opponent_id)
 
-    return replace(player, next_opponent=opponent_name)
+    return replace(player, next_opponent=opponent_name,
+                   upcoming_fixtures=tuple(fixture_details(match, player.team_id, team_names) for match in matches[:3]))
+
+
+def gameweek_outlook(fixtures: list[dict], team_id: int, team_names: dict[int, str], events: list[dict], *, horizon: int = 5) -> list[dict]:
+    """Keep explicit event buckets so blank and double gameweeks remain visible."""
+    if type(horizon) is not int or not 1 <= horizon <= 10:
+        raise ValueError("Gameweek horizon must be between 1 and 10.")
+    ordered = sorted((event for event in events if isinstance(event, dict) and type(event.get("id")) is int), key=lambda event: event["id"])
+    next_event = next((event["id"] for event in ordered if event.get("is_next") is True), None)
+    if next_event is None:
+        current = next((event["id"] for event in ordered if event.get("is_current") is True), None)
+        if current is not None:
+            next_event = next((event["id"] for event in ordered if event["id"] > current), None)
+    if next_event is None:
+        return []
+    matches = upcoming_fixtures_for_team(fixtures, team_id)
+    buckets = []
+    for event in [event for event in ordered if event["id"] >= next_event][:horizon]:
+        group = [fixture_details(match, team_id, team_names) for match in matches if match.get("event") == event["id"]]
+        buckets.append({"event": event["id"], "deadline_time": event.get("deadline_time"),
+                        "fixtures": group, "kind": "blank" if not group else "double" if len(group) > 1 else "single"})
+    return buckets

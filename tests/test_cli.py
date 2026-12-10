@@ -12,6 +12,20 @@ from fantasy_football_ai_analyst.interfaces.cli import main
 
 
 class CliTests(unittest.TestCase):
+    def test_refresh_and_status_share_the_new_active_snapshot(self) -> None:
+        from fantasy_football_ai_analyst import fpl_sync
+        from tests.fpl_helpers import bootstrap, fixtures
+        self.data_file.unlink()
+        with patch.object(fpl_sync, "fetch_fpl_json", side_effect=[bootstrap(), fixtures()]), redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(["refresh-data"]), 0)
+        self.assertIn("refreshed successfully", output.getvalue())
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(["data-status"]), 0)
+        self.assertIn("Players: 1; fixtures: 1", output.getvalue())
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(["list", "--availability", "flagged"]), 0)
+        self.assertIn("Alex Example", output.getvalue())
+
     def setUp(self) -> None:
         self.raw_players = [
             {

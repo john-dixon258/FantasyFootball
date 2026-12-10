@@ -39,6 +39,13 @@ class FindPlayersTests(unittest.TestCase):
 
 
 class ShortlistPlayersTests(unittest.TestCase):
+    def test_new_statistic_sorts_put_unknown_after_negative_or_zero_values(self) -> None:
+        first = Player("First", 1, 3, 5, 10, form=-1, points_per_game=1, expected_goal_involvements=2, minutes=90)
+        second = Player("Second", 1, 3, 5, 10, form=5, points_per_game=4, expected_goal_involvements=3, minutes=900)
+        unknown = Player("Unknown", 1, 3, 5, 10)
+        self.assertEqual(shortlist_players([unknown, first, second], sort_by="form"), [second, first, unknown])
+        self.assertEqual(shortlist_players([unknown, first, second], sort_by="expected-involvements-per-90"), [first, second, unknown])
+
     def setUp(self) -> None:
         self.expensive = Player("Alex Example", 1, 3, 7.5, 120, minutes=1800, team_name="Arsenal")
         self.value = Player("Casey Value", 2, 3, 5, 100, minutes=900, team_name="Chelsea")
@@ -126,6 +133,35 @@ class ShortlistPlayersTests(unittest.TestCase):
 
 
 class UpcomingFixtureTests(unittest.TestCase):
+    def test_enriched_fixtures_preserve_venue_gameweek_and_difficulty(self) -> None:
+        from fantasy_football_ai_analyst.analysis import gameweek_outlook
+        player = Player("Alex", 1, 3, 5, 10)
+        base = {"started": False, "finished": False, "kickoff_time": None, "team_h_difficulty": 2, "team_a_difficulty": 4}
+        fixtures = [{**base, "id": 1, "event": 2, "team_h": 1, "team_a": 2},
+                    {**base, "id": 2, "event": 2, "team_h": 3, "team_a": 1},
+                    {**base, "id": 3, "event": 4, "team_h": 1, "team_a": 2},
+                    {**base, "id": 4, "event": None, "team_h": 1, "team_a": 2}]
+        teams = {2: "Sample FC", 3: "United"}
+        enriched = add_next_opponent(player, fixtures, teams)
+        self.assertEqual(len(enriched.upcoming_fixtures), 3)
+        self.assertTrue(enriched.upcoming_fixtures[0]["is_home"])
+        self.assertEqual(enriched.upcoming_fixtures[0]["difficulty"], 2)
+        self.assertFalse(enriched.upcoming_fixtures[1]["is_home"])
+        self.assertEqual(enriched.upcoming_fixtures[1]["difficulty"], 4)
+        self.assertEqual(player.upcoming_fixtures, ())
+        events = [{"id": 1, "is_current": True}, {"id": 2, "is_next": True}, {"id": 3}, {"id": 4}]
+        outlook = gameweek_outlook(fixtures, 1, teams, events)
+        self.assertEqual([week["kind"] for week in outlook], ["double", "blank", "single"])
+        self.assertEqual(len(outlook[0]["fixtures"]), 2)
+        self.assertEqual(gameweek_outlook(fixtures, 1, teams, []), [])
+
+    def test_availability_filter_does_not_treat_unknown_as_available(self) -> None:
+        available = Player("Available", 1, 3, 5, 10, status="a")
+        flagged = Player("Flagged", 1, 3, 5, 10, status="i")
+        unknown = Player("Unknown", 1, 3, 5, 10)
+        for value, expected in [("available", available), ("flagged", flagged), ("unknown", unknown)]:
+            self.assertEqual(shortlist_players([available, flagged, unknown], availability=value), [expected])
+
     def test_orders_actual_instants_with_undated_matches_last(self) -> None:
         base = {"team_h": 1, "team_a": 2, "started": False, "finished": False}
         fixtures = [

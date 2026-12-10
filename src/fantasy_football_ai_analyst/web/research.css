@@ -1,4 +1,18 @@
 .research-panel { padding: 45px 0 15px; }
+.index-panel { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding: 24px; margin: 22px 0; border-radius: 14px; background: #163f35; color: #f4f8ef; }
+.index-panel .eyebrow { color: #d4f89c; font-size: .75rem; }
+.index-panel h2 { font-family: var(--sans); font-size: 1.25rem; font-weight: 650; letter-spacing: -.025em; margin: 8px 0; }
+.index-panel p { font-size: .875rem; margin: 0; max-width: 650px; color: #dbe6d7; }
+.index-panel .primary-button { background: #d4f89c; color: #163f35; font-size: .875rem; min-height: 44px; }
+.index-panel #index-message { flex-basis: 100%; color: #f4f8ef; }
+.index-panel #index-message:empty { display: none; }
+.research-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+.research-controls label { display: flex; flex-direction: column; gap: 6px; color: #536349; font-size: .875rem; font-weight: 600; min-width: 0; }
+.research-controls select { min-height: 42px; width: 100%; padding: 10px 30px 10px 10px; font-size: .875rem; border: 1px solid #d6decf; border-radius: 6px; background-color: #fff; }
+.research-panel .evidence-text { font-size: 1rem; line-height: 1.8; }
+.research-panel .evidence-date, .research-panel .evidence-score, .research-panel .evidence-details, .research-panel .evidence-source, .research-panel .research-warnings p, .research-panel .research-state p { font-size: .875rem; }
+@media (max-width: 650px) { .research-controls { grid-template-columns: repeat(2, minmax(0,1fr)); } .index-panel { padding: 20px 16px; } .index-panel .primary-button { width: 100%; justify-content: center; } }
+@media (max-width: 390px) { .research-controls { grid-template-columns: 1fr; } }
 .research-heading h1 { font-size: clamp(42px, 4.1vw, 68px); margin-top: 18px; }
 .research-heading > p { color: #64715d; font-size: 13px; line-height: 1.9; margin-bottom: 28px; }
 .research-form { padding: 23px; border: 1px solid #d9e1ce; border-radius: 11px; background: #fffef9; }

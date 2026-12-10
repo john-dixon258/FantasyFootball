@@ -5,6 +5,7 @@ LLM generation or live availability checks. No network requests happen here.
 """
 
 import json
+import hashlib
 import re
 import unicodedata
 from datetime import datetime
@@ -63,13 +64,14 @@ def get_stop_words() -> frozenset[str]:
     return frozenset(words)
 
 
-def _tokens(text: str) -> set[str]:
+@lru_cache(maxsize=4096)
+def _tokens(text: str) -> frozenset[str]:
     text = unicodedata.normalize("NFKD", text.casefold().replace("ø", "o"))
     text = "".join(character for character in text if not unicodedata.combining(character))
     words = set(re.findall(r"\w+", text))
     # A small explicit vocabulary, not a claim of semantic understanding.
     synonyms = {"injuries": "injury", "injured": "injury", "suspensions": "suspension"}
-    return {synonyms.get(word, word) for word in words}
+    return frozenset(synonyms.get(word, word) for word in words)
 
 
 def news_documents_from_bootstrap(
@@ -183,7 +185,8 @@ def chunk_documents(
 
 
 def load_knowledge(
-    bootstrap_file: str | Path, *, notes_file: str | Path | None = None
+    bootstrap_file: str | Path, *, notes_file: str | Path | None = None,
+    article_files: list[Path] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Load saved news, bundled methodology, and an optional local notes file."""
     payload = _read_json(bootstrap_file)
@@ -192,11 +195,88 @@ def load_knowledge(
         "player_id": player["id"],
         "player_name": f"{player['first_name'].strip()} {player['second_name'].strip()}",
         "alias": player.get("web_name") if isinstance(player.get("web_name"), str) else "",
+        "team_id": player.get("team"),
     } for player in payload["elements"]]
     documents.extend(load_curated_documents(BUNDLED_NOTES_FILE))
     if notes_file is not None:
         documents.extend(load_curated_documents(notes_file))
-    return chunk_documents(documents), players
+    raw_teams = payload.get("teams", [])
+    if not isinstance(raw_teams, list):
+        raise ValueError("Knowledge bootstrap teams must be an array.")
+    teams = {}
+    for team in raw_teams:
+        if not isinstance(team, dict) or type(team.get("id")) is not int or team["id"] <= 0 or not isinstance(team.get("name"), str) or not team["name"].strip():
+            raise ValueError("Knowledge teams need positive IDs and nonblank names.")
+        if team["id"] in teams:
+            raise ValueError("Knowledge teams contain a duplicate ID.")
+        teams[team["id"]] = team["name"].strip()
+    for player in players:
+        if player["team_id"] is not None and (type(player["team_id"]) is not int or player["team_id"] <= 0):
+            raise ValueError("Knowledge player team IDs must be positive integers or null.")
+    for player in players:
+        player["team_name"] = teams.get(player.get("team_id"))
+    matchers = _article_name_matchers(players)
+    seen_ids, seen_urls, seen_text = set(), set(), set()
+    for path in article_files or []:
+        for document in load_curated_documents(path):
+            key = document["document_id"]
+            url = str(document.get("source_url") or "").rstrip("/")
+            shared_url = url.endswith("/__data.json")
+            text_key = hashlib.sha256(document["text"].strip().encode()).hexdigest()
+            if key in seen_ids or (url and not shared_url and url in seen_urls) or text_key in seen_text:
+                continue
+            seen_ids.add(key); seen_text.add(text_key)
+            if url and not shared_url:
+                seen_urls.add(url)
+            document["source_type"] = "fpl_article" if key.startswith("pl-fantasy-") else "club_article"
+            document["source_file"] = str(path)
+            document["club_id"] = next((team_id for team_id, name in teams.items() if name.casefold() == document["source_name"].casefold()), None)
+            document["audience"] = article_audience(document)
+            documents.append(document)
+    chunks = chunk_documents(documents)
+    roster = {player["player_id"]: player for player in players}
+    for chunk in chunks:
+        if chunk["source_type"] in {"club_article", "fpl_article"}:
+            # Linking at passage level prevents a long multi-player article's
+            # opening list of names attributing every later paragraph to them all.
+            chunk["player_names"] = list(dict.fromkeys(chunk["player_names"] + article_player_names(chunk, players, matchers=matchers)))
+        elif chunk.get("player_id") in roster:
+            chunk["club_id"] = roster[chunk["player_id"]].get("team_id")
+    return chunks, players
+
+
+def article_audience(document: dict) -> str:
+    """Conservative hints from explicit source paths/titles, not inferred facts."""
+    words = _tokens(f"{document.get('source_url', '')} {document.get('title', '')}")
+    if words & {"women", "womens", "academy", "u18", "u21", "under18", "under21", "tickets", "ticketing", "hospitality", "membership", "community", "foundation"}:
+        return "other"
+    return "unknown"
+
+
+def _article_name_matchers(players: list[dict]) -> list[dict]:
+    aliases = {}
+    for player in players:
+        alias = frozenset(_tokens(player.get("alias", "")))
+        if alias:
+            aliases.setdefault(alias, []).append(player)
+    matchers = []
+    for player in players:
+        full_name = _tokens(player["player_name"])
+        alias = frozenset(_tokens(player.get("alias", "")))
+        safe_alias = alias and len(aliases[alias]) == 1 and not (alias & GENERIC_NAME_WORDS) and all(len(word) >= 3 for word in alias)
+        matchers.append({"name": player["player_name"], "team_id": player.get("team_id"), "full_name": full_name, "alias": alias if safe_alias else None})
+    return matchers
+
+
+def article_player_names(document: dict, players: list[dict], *, matchers: list[dict] | None = None) -> list[str]:
+    """Full names are strongest; only unique, non-generic aliases add links."""
+    words = _tokens(f"{document['title']} {document['text']}")
+    return [item["name"] for item in (matchers if matchers is not None else _article_name_matchers(players))
+            if item["full_name"] <= words or (item["alias"] and item["alias"] <= words
+                and (document.get("club_id") is None or item["team_id"] == document["club_id"]))]
+
+
+GENERIC_NAME_WORDS = frozenset({"will", "max", "may", "king", "wood", "burn", "long", "white", "young", "cash", "march", "gray", "brown", "hope", "hall", "rice"})
 
 
 def mentioned_players(query: str, players: list[dict]) -> list[dict]:
@@ -206,6 +286,7 @@ def mentioned_players(query: str, players: list[dict]) -> list[dict]:
     if full_matches:
         return full_matches
     meaningful_words = raw_words - get_stop_words()
+    meaningful_words -= GENERIC_NAME_WORDS
     return [player for player in players if meaningful_words & {
         word for word in _tokens(f"{player['player_name']} {player.get('alias', '')}")
         if len(word) >= 3

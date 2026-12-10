@@ -1,0 +1,38 @@
+{
+  "description": "Fictional football evidence for a small, reproducible retrieval evaluation. Not real player news.",
+  "players": [
+    {"id": 1, "first_name": "Leon", "second_name": "Vale", "team": 1},
+    {"id": 2, "first_name": "Aaron", "second_name": "Vale", "team": 1},
+    {"id": 3, "first_name": "Daniel", "second_name": "Cove", "team": 1},
+    {"id": 4, "first_name": "Marcus", "second_name": "Roe", "team": 1},
+    {"id": 5, "first_name": "Oliver", "second_name": "North", "team": 1}
+  ],
+  "documents": [
+    {"id": "vale-injury", "title": "Leon Vale medical update", "date": "2026-12-07T12:00:00Z", "names": ["Leon Vale"], "text": "Leon Vale missed training with a hamstring injury. His return date is unknown."},
+    {"id": "vale-return", "title": "Leon Vale returns to full training", "date": "2026-12-10T10:00:00Z", "names": ["Leon Vale"], "text": "Leon Vale completed full training. The manager confirmed he is available for Saturday."},
+    {"id": "aaron-fit", "title": "Aaron Vale availability", "date": "2026-12-10T10:00:00Z", "names": ["Aaron Vale"], "text": "Aaron Vale is fit and available. He completed the match without discomfort."},
+    {"id": "aaron-contract", "title": "Aaron Vale contract extension", "date": "2026-12-10T10:00:00Z", "names": ["Aaron Vale"], "text": "Aaron Vale agreed a two-year extension to his contract. The club confirmed the new deal today."},
+    {"id": "cove-rested", "title": "Manager explains Daniel Cove absence", "date": "2026-12-09T10:00:00Z", "names": ["Daniel Cove"], "text": "Daniel Cove was rested. The manager confirmed he has no injury. Selection for Saturday remains undecided."},
+    {"id": "roe-old", "title": "Marcus Roe injury update", "date": "2026-11-01T10:00:00Z", "names": ["Marcus Roe"], "text": "Marcus Roe will miss the next match with an ankle injury."},
+    {"id": "club-fixtures", "title": "Example FC fixture schedule", "date": "2026-12-10T10:00:00Z", "names": [], "text": "Example FC face Riverside away on Saturday and Hilltown at home the following Wednesday."},
+    {"id": "captain-opinion", "title": "Opinion: captain Leon Vale", "date": "2026-12-10T10:00:00Z", "names": ["Leon Vale"], "text": "Our columnist recommends Leon Vale as captain because of his attacking potential. This is editorial opinion, rather than a measured forecast."},
+    {"id": "undated-roe", "title": "Marcus Roe rehabilitation", "date": null, "names": ["Marcus Roe"], "text": "Marcus Roe has resumed individual training. A return date has not been confirmed."},
+    {"id": "vale-return-copy", "canonical_id": "vale-return", "title": "Leon Vale returns to full training", "date": "2026-12-10T10:00:00Z", "names": ["Leon Vale"], "text": "Leon Vale completed full training. The manager confirmed he is available for Saturday."}
+  ],
+  "cases": [
+    {"query": "What are Expected Goals?", "expected": ["guide-expected-stats"]},
+    {"query": "Any updates on Leon Vale?", "expected": ["vale-return"], "forbidden": ["aaron-fit"]},
+    {"query": "Could Leon Vale be considered for selection this weekend?", "expected": ["vale-return"], "forbidden": ["aaron-fit"]},
+    {"query": "Is Aaron Vale available?", "expected": ["aaron-fit"], "forbidden": ["vale-return", "vale-injury"]},
+    {"query": "Why was Daniel Cove absent?", "expected": ["cove-rested"]},
+    {"query": "Will Daniel Cove start on Saturday?", "expected": ["cove-rested"]},
+    {"query": "Marcus Roe injury news", "since": "2026-12-03", "expected": []},
+    {"query": "Any updates on Marcus Roe?", "expected": ["roe-old", "undated-roe"]},
+    {"query": "Who do Example FC play next?", "expected": ["club-fixtures"]},
+    {"query": "Why should I captain Leon Vale?", "expected": ["captain-opinion"]},
+    {"query": "Has Leon Vale signed a new contract?", "expected": []},
+    {"query": "Did Aaron Vale extend his contract?", "expected": ["aaron-contract"], "forbidden": ["vale-return", "vale-injury"]},
+    {"query": "Any injury news for Oliver North?", "expected": []},
+    {"query": "Any injury news for Harvey Unknown?", "expected": []}
+  ]
+}

@@ -22,6 +22,9 @@ class KnowledgeCliTests(unittest.TestCase):
         ]}), encoding="utf-8")
         for name, value in (("PLAYER_DATA_FILE", self.path),
                             ("FIXTURE_DATA_FILE", self.path.with_name("absent-fixtures.json")),
+                            ("ARTICLE_DIRECTORY", self.path.parent / "articles"),
+                            ("FANTASY_ARTICLES_FILE", self.path.parent / "fantasy.json"),
+                            ("KNOWLEDGE_INDEX_DIRECTORY", self.path.parent / "index"),
                             ("KNOWLEDGE_NOTES_FILE", self.path.with_name("optional-notes.json"))):
             patcher = patch.object(cli, name, value)
             patcher.start()

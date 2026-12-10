@@ -6,6 +6,17 @@ from fantasy_football_ai_analyst.player import Player, player_from_fpl_record
 
 
 class PlayerConversionTests(unittest.TestCase):
+    def test_optional_decimal_statistics_and_expected_involvements(self) -> None:
+        raw = {"first_name": "Alex", "second_name": "Example", "team": 1, "element_type": 3, "now_cost": 75, "total_points": 100}
+        player = player_from_fpl_record({**raw, "form": "-1.0", "points_per_game": "4.5", "expected_goals": "2.30",
+                                       "expected_assists": "1.20", "expected_goal_involvements": "3.5", "minutes": 450, "starts": 5})
+        self.assertEqual(player.form, -1)
+        self.assertAlmostEqual(player.expected_involvements_per_90, 0.7)
+        self.assertIsNone(player_from_fpl_record(raw).expected_involvements_per_90)
+        for field, value in [("form", True), ("expected_goals", "nan"), ("expected_assists", "-1"), ("selected_by_percent", 101), ("points_per_game", [])]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                player_from_fpl_record({**raw, field: value})
+
     def setUp(self) -> None:
         self.raw_record = {
             "first_name": "Alex",
@@ -29,6 +40,25 @@ class PlayerConversionTests(unittest.TestCase):
                 total_points=120,
             ),
         )
+
+    def test_availability_preserves_zero_chance_and_unknown_fields(self) -> None:
+        player = player_from_fpl_record({**self.raw_record, "status": "d", "news": " Training assessment ",
+                                         "news_added": "2026-12-10T12:00:00Z", "chance_of_playing_next_round": 0})
+        self.assertEqual(player.chance_of_playing_next_round, 0)
+        self.assertIsNone(player.chance_of_playing_this_round)
+        self.assertEqual(player.news, "Training assessment")
+        self.assertEqual(player.status, "d")
+        unknown = player_from_fpl_record(self.raw_record)
+        self.assertIsNone(unknown.status)
+        self.assertIsNone(unknown.chance_of_playing_next_round)
+
+    def test_availability_fields_reject_malformed_external_data(self) -> None:
+        fields = [("status", "unknown-code"), ("status", {}), ("news", 7),
+                  ("news_added", "2026-12-10T12:00:00"), ("news_added", 123)]
+        fields.extend(("chance_of_playing_next_round", value) for value in [True, -1, 101, 75.0, "75"])
+        for field, value in fields:
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                player_from_fpl_record({**self.raw_record, field: value})
 
     def test_reports_a_missing_field(self) -> None:
         del self.raw_record["team"]

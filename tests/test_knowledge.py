@@ -140,7 +140,7 @@ class KnowledgeTests(unittest.TestCase):
 
     def test_bundled_notes_are_real_methodology_not_fictional_football_updates(self) -> None:
         documents = knowledge.load_curated_documents(knowledge.BUNDLED_NOTES_FILE)
-        self.assertEqual(len(documents), 6)
+        self.assertEqual(len(documents), 7)
         self.assertTrue(all(document["source_name"] == "Touchline methodology" for document in documents))
         self.assertTrue(all(document["player_id"] is None for document in documents))
         self.assertIsNone(documents[0]["published_at"])
@@ -169,7 +169,7 @@ class KnowledgeTests(unittest.TestCase):
                 knowledge.load_knowledge(path)
             path.write_text(json.dumps(self.payload), encoding="utf-8")
             documents, players = knowledge.load_knowledge(path)
-            self.assertEqual(len(documents), 10)
+            self.assertEqual(len(documents), 11)
             self.assertEqual(len(players), 5)
 
 

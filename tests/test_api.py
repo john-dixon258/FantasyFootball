@@ -36,6 +36,9 @@ class ApiTests(unittest.TestCase):
         ]), encoding="utf-8")
         for name, path in (("PLAYER_DATA_FILE", self.players_file),
                            ("FIXTURE_DATA_FILE", self.fixtures_file),
+                           ("ARTICLE_DIRECTORY", self.players_file.parent / "articles"),
+                           ("FANTASY_ARTICLES_FILE", self.players_file.parent / "fantasy.json"),
+                           ("KNOWLEDGE_INDEX_DIRECTORY", self.players_file.parent / "index"),
                            ("KNOWLEDGE_NOTES_FILE", self.players_file.with_name("notes.json"))):
             patcher = patch.object(api, name, path)
             patcher.start()
@@ -52,6 +55,80 @@ class ApiTests(unittest.TestCase):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_research_includes_collected_articles_and_date_filters(self) -> None:
+        articles = self.players_file.parent / "articles"
+        articles.mkdir()
+        (articles / "example.json").write_text(json.dumps([{
+            "document_id": "club-story", "title": "Alex Example training", "text": "Alex Example has returned to training with the squad.",
+            "source_name": "Arsenal", "source_url": "https://example.org/news/training", "published_at": "2026-12-10T10:00:00Z"}]), encoding="utf-8")
+        response = self.client.get("/knowledge/search", params={"query": "Alex Example training", "source": "articles", "since": "2026-12-01"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["results"][0]["source_type"], "club_article")
+        self.assertEqual(response.json()["results"][0]["source_document_id"], "club-story")
+        self.assertEqual(self.client.get("/knowledge/search?query=training&mode=semantic").status_code, 503)
+        self.assertEqual(self.client.get("/knowledge/search?query=training&player_id=999").status_code, 404)
+        self.assertEqual(self.client.get("/knowledge/search?query=training&since=invalid").status_code, 422)
+        self.assertEqual(self.client.get("/knowledge/search?query=training&mode=invalid").status_code, 422)
+        status = self.client.get("/knowledge/index")
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["status"], "missing")
+
+    def test_index_build_is_same_origin_and_does_not_implicitly_download_models(self) -> None:
+        with patch.object(api.semantic, "build_index", return_value={"status": "busy", "message": "Already building"}) as build:
+            self.assertEqual(self.client.post("/knowledge/index", headers={"Origin": "https://other.example"}).status_code, 403)
+            build.assert_not_called()
+            self.assertEqual(self.client.post("/knowledge/index").status_code, 409)
+        with patch.object(api.semantic, "build_index", side_effect=ValueError("Prepare the local model first")), self.assertLogs(api.logger, level="ERROR"):
+            self.assertEqual(self.client.post("/knowledge/index").status_code, 503)
+
+    def test_team_dropdown_does_not_require_a_fixture_file(self) -> None:
+        self.fixtures_file.unlink()
+        self.assertEqual(self.client.get("/teams").status_code, 200)
+
+    def test_refresh_works_without_existing_files_and_is_visible_to_all_routes(self) -> None:
+        from fantasy_football_ai_analyst import fpl_sync
+        from tests.fpl_helpers import bootstrap, fixtures
+        self.players_file.unlink()
+        self.fixtures_file.unlink()
+        with patch.object(fpl_sync, "fetch_fpl_json", side_effect=[bootstrap(), fixtures()]):
+            response = self.client.post("/dataset/refresh", headers={"Origin": "http://testserver"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "success")
+        result = self.client.get("/players").json()["players"][0]
+        self.assertEqual(result["chance_of_playing_next_round"], 0)
+        self.assertEqual(result["upcoming_fixtures"][0]["difficulty"], 2)
+        self.assertIsNotNone(self.client.get("/dataset").json()["fetched_at"])
+        outlook = self.client.get("/teams/1/outlook").json()
+        self.assertEqual(outlook["gameweeks"][0]["event"], 2)
+        self.assertEqual(self.client.get("/teams/999/outlook").status_code, 404)
+        self.assertEqual(self.client.get("/teams/1/outlook?horizon=0").status_code, 422)
+
+    def test_refresh_rejects_other_browser_origins_before_download(self) -> None:
+        with patch.object(api, "refresh_fpl_data") as fetch:
+            response = self.client.post("/dataset/refresh", headers={"Origin": "https://other.example"})
+        self.assertEqual(response.status_code, 403)
+        fetch.assert_not_called()
+
+    def test_failed_refresh_retains_the_previous_snapshot(self) -> None:
+        from fantasy_football_ai_analyst import fpl_sync
+        before = self.client.get("/players").json()
+        with patch.object(fpl_sync, "fetch_fpl_json", side_effect=ValueError("FPL offline")), self.assertLogs(fpl_sync.logger, level="WARNING"):
+            response = self.client.post("/dataset/refresh")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["status"], "failed")
+        self.assertEqual(self.client.get("/players").json(), before)
+        self.assertIn("last refresh failed", " ".join(self.client.get("/dataset").json()["warnings"]))
+
+    def test_player_status_filter_and_unknown_gameweeks(self) -> None:
+        self.payload["elements"][0].update(status="i", chance_of_playing_next_round=25)
+        self.players_file.write_text(json.dumps(self.payload), encoding="utf-8")
+        result = self.client.get("/players?availability=flagged").json()
+        self.assertEqual([player["player_id"] for player in result["players"]], [1])
+        self.assertEqual(self.client.get("/players?availability=fit").status_code, 422)
+        result = self.client.get("/teams/1/outlook").json()
+        self.assertEqual(result["gameweeks"], [])
+        self.assertTrue(result["warnings"])
 
     def test_shortlist_filters_ranks_and_enriches_players(self) -> None:
         response = self.client.get("/players", params={
@@ -159,7 +236,7 @@ class ApiTests(unittest.TestCase):
     def test_docs_and_openapi_describe_the_endpoints(self) -> None:
         self.assertEqual(self.client.get("/docs").status_code, 200)
         schema = self.client.get("/openapi.json").json()
-        self.assertEqual(set(schema["paths"]), {"/health", "/players", "/compare", "/teams", "/dataset", "/knowledge/search"})
+        self.assertEqual(set(schema["paths"]), {"/health", "/players", "/compare", "/teams", "/dataset", "/knowledge/search", "/knowledge/index", "/dataset/refresh", "/teams/{team_id}/outlook"})
         self.assertIn("PlayerResponse", schema["components"]["schemas"])
 
     def test_dashboard_and_assets_work_without_snapshot_files(self) -> None:

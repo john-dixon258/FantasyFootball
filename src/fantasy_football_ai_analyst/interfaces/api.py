@@ -1,29 +1,39 @@
 """HTTP input and JSON output around the same analysis used by the CLI."""
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
+from datetime import date
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from fantasy_football_ai_analyst.analysis import (
     add_next_opponent,
+    gameweek_outlook,
     find_players,
     resolve_team_filter,
     shortlist_players,
 )
 from fantasy_football_ai_analyst.data import load_fixtures, load_players
 from fantasy_football_ai_analyst.player import Player
-from fantasy_football_ai_analyst.knowledge import load_knowledge, mentioned_players, search_documents
+from fantasy_football_ai_analyst.fpl_sync import dataset_summary, refresh_fpl_data, resolve_snapshot_paths
+from fantasy_football_ai_analyst.research import article_paths, load_research_corpus, retrieve
+from fantasy_football_ai_analyst import semantic
 
 
 PLAYER_DATA_FILE = Path("data/local/fpl-bootstrap.json")
 FIXTURE_DATA_FILE = Path("data/local/fpl-fixtures.json")
 KNOWLEDGE_NOTES_FILE = Path("data/local/football-notes.json")
+ARTICLE_DIRECTORY = Path("data/local/club-site-news")
+FANTASY_ARTICLES_FILE = Path("data/local/fpl-articles.json")
+KNOWLEDGE_INDEX_DIRECTORY = semantic.INDEX_DIRECTORY
 WEB_DIRECTORY = Path(__file__).resolve().parents[1] / "web"
 logger = logging.getLogger(__name__)
 
@@ -33,6 +43,16 @@ app = FastAPI(
     version="0.1.0",
 )
 app.mount("/assets", StaticFiles(directory=WEB_DIRECTORY), name="assets")
+
+
+class FixtureResponse(BaseModel):
+    fixture_id: int | None
+    event: int | None
+    opponent_id: int
+    opponent_name: str | None
+    is_home: bool
+    kickoff_time: datetime | None
+    difficulty: int | None
 
 
 class PlayerResponse(BaseModel):
@@ -53,6 +73,20 @@ class PlayerResponse(BaseModel):
     next_opponent: str | None
     points_per_million: float | None
     points_per_90: float | None
+    status: str | None = None
+    news: str | None = None
+    news_added: datetime | None = None
+    chance_of_playing_next_round: int | None = None
+    chance_of_playing_this_round: int | None = None
+    upcoming_fixtures: list[FixtureResponse] = Field(default_factory=list)
+    form: float | None = None
+    points_per_game: float | None = None
+    selected_by_percent: float | None = None
+    expected_goals: float | None = None
+    expected_assists: float | None = None
+    expected_goal_involvements: float | None = None
+    expected_involvements_per_90: float | None = None
+    starts: int | None = None
 
 
 class PlayerResults(BaseModel):
@@ -71,6 +105,38 @@ class DatasetResponse(BaseModel):
     team_count: int
     players_file_saved_at: datetime
     fixtures_file_saved_at: datetime
+    fixture_count: int
+    fetched_at: datetime | None
+    freshness: Literal["fresh", "stale", "unknown"]
+    warnings: list[str]
+    current_gameweek: int | None
+    next_gameweek: int | None
+    next_deadline: datetime | None
+    last_refresh_attempt: dict | None
+
+
+class RefreshResponse(BaseModel):
+    status: Literal["success", "failed", "busy"]
+    attempted_at: datetime
+    refreshed_at: datetime | None
+    player_count: int | None
+    fixture_count: int | None
+    error: str | None
+    message: str
+
+
+class GameweekResponse(BaseModel):
+    event: int
+    deadline_time: datetime | None
+    fixtures: list[FixtureResponse]
+    kind: Literal["blank", "single", "double"]
+
+
+class TeamOutlookResponse(BaseModel):
+    team_id: int
+    team_name: str
+    gameweeks: list[GameweekResponse]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class EvidenceResponse(BaseModel):
@@ -82,7 +148,7 @@ class EvidenceResponse(BaseModel):
     player_id: int | None
     player_name: str | None
     player_names: list[str]
-    source_type: Literal["fpl_news", "curated_note"]
+    source_type: Literal["fpl_news", "curated_note", "club_article", "fpl_article"]
     source_name: str
     source_file: str | None
     source_url: str | None
@@ -91,7 +157,11 @@ class EvidenceResponse(BaseModel):
     retrieved_at: datetime | None
     matched_words: list[str]
     match_count: int
-    score: int = Field(description="Keyword ranking score, not a confidence or probability.")
+    score: float = Field(description="Retrieval ranking score, not a confidence or probability.")
+    similarity: float | None = None
+    retrieval_mode: str = "keyword"
+    club_id: int | None = None
+    audience: str = "unknown"
 
 
 class KnowledgeResults(BaseModel):
@@ -102,14 +172,17 @@ class KnowledgeResults(BaseModel):
     matched_players: list[str]
     status: Literal["evidence_found", "insufficient_evidence"]
     retrieval_method: str = "player-aware keyword retrieval"
+    index_status: str = "missing"
     warnings: list[str]
 
 
-def get_data() -> tuple[list[Player], list[dict], dict[int, str]]:
+def get_data(request: Request) -> tuple[list[Player], list[dict], dict[int, str]]:
     """Read once per request so replacing a snapshot needs no server restart."""
     try:
-        players, team_names = load_players(PLAYER_DATA_FILE)
-        fixtures = load_fixtures(FIXTURE_DATA_FILE)
+        players_path, fixtures_path = resolve_snapshot_paths(PLAYER_DATA_FILE, FIXTURE_DATA_FILE)
+        request.state.snapshot_paths = (players_path, fixtures_path)
+        players, team_names = load_players(players_path)
+        fixtures = load_fixtures(fixtures_path)
     except ValueError as error:
         logger.error("Cannot load local FPL data: %s", error)
         raise HTTPException(
@@ -122,9 +195,11 @@ def get_data() -> tuple[list[Player], list[dict], dict[int, str]]:
 def get_knowledge() -> tuple[list[dict], list[dict]]:
     """Search reads player news independently of fixture-file availability."""
     try:
-        return load_knowledge(
-            PLAYER_DATA_FILE,
+        players_path, _ = resolve_snapshot_paths(PLAYER_DATA_FILE, FIXTURE_DATA_FILE)
+        return load_research_corpus(
+            players_path,
             notes_file=KNOWLEDGE_NOTES_FILE if KNOWLEDGE_NOTES_FILE.exists() else None,
+            articles=article_paths(ARTICLE_DIRECTORY, FANTASY_ARTICLES_FILE),
         )
     except ValueError as error:
         logger.error("Cannot load local knowledge: %s", error)
@@ -139,21 +214,27 @@ def search_knowledge(
     data: Annotated[tuple[list[dict], list[dict]], Depends(get_knowledge)],
     query: Annotated[str, Query(min_length=1, max_length=400, pattern=r"\S")],
     limit: Annotated[int, Query(ge=1, le=20)] = 5,
+    mode: Literal["auto", "keyword", "semantic", "hybrid"] = "auto",
+    player_id: Annotated[int | None, Query(gt=0)] = None,
+    club_id: Annotated[int | None, Query(gt=0)] = None,
+    since: date | None = None,
+    source: Literal["all", "articles", "fpl_news", "methodology"] = "all",
+    scope: Literal["first_team", "all"] = "first_team",
 ) -> KnowledgeResults:
     """Retrieve sourced evidence. This endpoint does not generate an LLM answer."""
     documents, players = data
+    if player_id is not None and not any(player["player_id"] == player_id for player in players):
+        raise HTTPException(status_code=404, detail="Player ID was not found in the current roster.")
+    if club_id is not None and not any(player.get("team_id") == club_id for player in players):
+        raise HTTPException(status_code=404, detail="Club ID was not found in the current roster.")
     try:
-        results = search_documents(documents, query, limit=limit, players=players)
-        names = [player["player_name"] for player in mentioned_players(query, players)]
+        outcome = retrieve(documents, players, query, limit=limit, mode=mode, index_directory=KNOWLEDGE_INDEX_DIRECTORY,
+                           player_id=player_id, club_id=club_id, since=since, source=source, scope=scope)
+        results = outcome["results"]
     except ValueError as error:
         logger.error("Knowledge search unavailable: %s", error)
         raise HTTPException(status_code=503, detail=str(error)) from error
-    warnings = [
-        "Saved evidence is not a live availability check. Verify the dates and original source.",
-        "Keyword scores measure overlap, not factual accuracy or confidence. No LLM answer is generated.",
-    ]
-    if not results:
-        warnings.append("No supporting evidence was found. A missing news note does not confirm fitness.")
+    warnings = outcome["warnings"]
     now = datetime.now(timezone.utc)
     dated_news = [result for result in results if result["source_type"] == "fpl_news"]
     if any(not result["news_added"] for result in dated_news):
@@ -164,9 +245,44 @@ def search_knowledge(
         warnings.append("At least one FPL note was added more than 14 days ago. This is an age flag, not a fitness assessment.")
     return KnowledgeResults(
         query=query.strip(), results=[EvidenceResponse.model_validate(result) for result in results],
-        count=len(results), document_count=len(documents), matched_players=names,
+        count=len(results), document_count=len(documents), matched_players=outcome["matched_players"],
         status="evidence_found" if results else "insufficient_evidence", warnings=warnings,
+        retrieval_method=outcome["retrieval_method"], index_status=outcome["index_status"],
     )
+
+
+@app.get("/knowledge/index")
+def knowledge_index_status(data: Annotated[tuple[list[dict], list[dict]], Depends(get_knowledge)]) -> dict:
+    documents, _ = data
+    return {**semantic.index_status(documents, directory=KNOWLEDGE_INDEX_DIRECTORY),
+            "document_count": len({entry["source_document_id"] for entry in documents}),
+            "sources": dict(Counter(entry["source_type"] for entry in documents))}
+
+
+def _require_same_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    try:
+        source = urlsplit(origin)
+    except ValueError as error:
+        raise HTTPException(status_code=403, detail="Invalid request origin.") from error
+    if source.netloc.casefold() != request.url.netloc.casefold() or source.scheme != request.url.scheme:
+        raise HTTPException(status_code=403, detail="This action must be requested from the application's origin.")
+
+
+@app.post("/knowledge/index")
+def build_knowledge_index(request: Request, response: Response,
+                         data: Annotated[tuple[list[dict], list[dict]], Depends(get_knowledge)]) -> dict:
+    _require_same_origin(request)
+    try:
+        report = semantic.build_index(data[0], directory=KNOWLEDGE_INDEX_DIRECTORY)
+    except ValueError as error:
+        logger.error("Index build failed: %s", error)
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if report["status"] == "busy":
+        response.status_code = 409
+    return report
 
 
 @app.get("/health")
@@ -182,11 +298,14 @@ def dashboard() -> FileResponse:
 
 
 @app.get("/teams", response_model=list[TeamResponse])
-def list_teams(
-    data: Annotated[tuple[list[Player], list[dict], dict[int, str]], Depends(get_data)],
-) -> list[TeamResponse]:
+def list_teams() -> list[TeamResponse]:
     """Return the complete bootstrap team lookup for the browser's dropdown."""
-    _, _, team_names = data
+    try:
+        players_path, _ = resolve_snapshot_paths(PLAYER_DATA_FILE, FIXTURE_DATA_FILE)
+        _, team_names = load_players(players_path)
+    except ValueError as error:
+        logger.error("Cannot load local team names: %s", error)
+        raise HTTPException(status_code=503, detail="Local team information is unavailable.") from error
     return [
         TeamResponse(team_id=team_id, name=name)
         for team_id, name in sorted(team_names.items(), key=lambda team: team[1].casefold())
@@ -194,23 +313,47 @@ def list_teams(
 
 
 @app.get("/dataset", response_model=DatasetResponse)
-def dataset_info(
-    data: Annotated[tuple[list[Player], list[dict], dict[int, str]], Depends(get_data)],
-) -> DatasetResponse:
-    """Describe the saved files; file modification time is not source freshness."""
-    players, _, team_names = data
+def dataset_info() -> DatasetResponse:
+    """Describe actual fetch time, gameweek context and the last refresh attempt."""
     try:
-        players_saved = PLAYER_DATA_FILE.stat().st_mtime
-        fixtures_saved = FIXTURE_DATA_FILE.stat().st_mtime
-    except OSError as error:
+        return DatasetResponse.model_validate(dataset_summary(PLAYER_DATA_FILE, FIXTURE_DATA_FILE))
+    except (OSError, ValueError) as error:
         logger.error("Cannot inspect local FPL snapshots: %s", error)
         raise HTTPException(status_code=503, detail="Local snapshot information is unavailable.") from error
-    return DatasetResponse(
-        player_count=len(players),
-        team_count=len(team_names),
-        players_file_saved_at=datetime.fromtimestamp(players_saved, tz=timezone.utc),
-        fixtures_file_saved_at=datetime.fromtimestamp(fixtures_saved, tz=timezone.utc),
-    )
+
+
+@app.post("/dataset/refresh", response_model=RefreshResponse,
+          responses={409: {"description": "Refresh already running"}, 503: {"description": "Refresh failed; prior snapshot retained"}})
+def refresh_dataset(request: Request, response: Response) -> RefreshResponse:
+    """Fetch a consistent new snapshot without requiring an existing dataset."""
+    _require_same_origin(request)
+    report = refresh_fpl_data(PLAYER_DATA_FILE, FIXTURE_DATA_FILE)
+    response.status_code = {"success": 200, "busy": 409, "failed": 503}[report["status"]]
+    return RefreshResponse.model_validate(report)
+
+
+@app.get("/teams/{team_id}/outlook", response_model=TeamOutlookResponse)
+def team_outlook(
+    request: Request,
+    team_id: int,
+    data: Annotated[tuple[list[Player], list[dict], dict[int, str]], Depends(get_data)],
+    horizon: Annotated[int, Query(ge=1, le=10)] = 5,
+) -> TeamOutlookResponse:
+    """Explicit gameweek buckets preserve blanks and doubles in the saved schedule."""
+    _, fixtures, teams = data
+    if team_id not in teams:
+        raise HTTPException(status_code=404, detail="Team was not found in this snapshot.")
+    try:
+        payload = json.loads(request.state.snapshot_paths[0].read_text(encoding="utf-8-sig"))
+        events = payload.get("events", []) if isinstance(payload, dict) else []
+        if not isinstance(events, list):
+            raise ValueError("Saved events must be an array.")
+        outlook = gameweek_outlook(fixtures, team_id, teams, events, horizon=horizon)
+    except (OSError, ValueError) as error:
+        logger.error("Cannot load team outlook: %s", error)
+        raise HTTPException(status_code=503, detail="Saved gameweek information is unavailable.") from error
+    return TeamOutlookResponse(team_id=team_id, team_name=teams[team_id], gameweeks=outlook,
+                               warnings=[] if outlook else ["No upcoming gameweek metadata is available."])
 
 
 @app.get(
@@ -224,9 +367,10 @@ def list_players(
         str | None, Query(pattern="^([Gg][Kk]|[Dd][Ee][Ff]|[Mm][Ii][Dd]|[Ff][Ww][Dd])$")
     ] = None,
     team: str | None = None,
+    availability: Literal["available", "flagged", "unknown"] | None = None,
     max_price: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
     min_minutes: Annotated[int, Query(ge=0)] = 0,
-    sort_by: Literal["points", "price", "points-per-million", "points-per-90"] = "points",
+    sort_by: Literal["points", "price", "points-per-million", "points-per-90", "form", "points-per-game", "expected-involvements-per-90"] = "points",
     limit: Annotated[int, Query(gt=0, le=1000)] = 20,
 ) -> PlayerResults:
     """Shortlist players; an unknown team skips that filter and returns a warning."""
@@ -238,6 +382,7 @@ def list_players(
         players,
         position=position,
         team=team,
+        availability=availability,
         max_price=max_price,
         min_minutes=min_minutes,
         sort_by=sort_by,

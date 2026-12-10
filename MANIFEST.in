@@ -1,0 +1,3 @@
+prune src/fantasy_football_ai_analyst/_local
+prune tests/local_collectors
+prune docs/local

@@ -1,4 +1,5 @@
 import { setupResearch } from '/assets/research.js';
+import { setupDataDesk, availabilityMarkup, availabilityLabel, fixturesMarkup, formatDate } from '/assets/data-desk.js';
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -21,6 +22,7 @@ const state = {
   controller: null,
   comparisonController: null,
   filters: {},
+  dataset: null,
 };
 
 function escape(value) {
@@ -83,6 +85,7 @@ function readFilters() {
   return {
     position: state.position,
     team: $('#team-filter').value,
+    availability: $('#availability-filter').value,
     max_price: maximum < Number($('#price-filter').max) ? String(maximum) : '',
     min_minutes: $('#minutes-filter').value,
     sort_by: $('#sort-select').value,
@@ -101,6 +104,7 @@ function syncUrl() {
     params.set('view', 'research');
     const question = $('#research-query').value.trim();
     if (question) params.set('question', question);
+    for (const [key, value] of Object.entries(research.getUrlState())) if (value) params.set(key, value);
   }
   const query = params.toString();
   history.replaceState(null, '', `${location.pathname}${query ? `?${query}` : ''}`);
@@ -116,7 +120,7 @@ function updatePrice() {
 function setBusy(busy) {
   $('#table-panel').setAttribute('aria-busy', String(busy));
   $('#filter-form button[type="submit"]').disabled = busy;
-  $('#refresh-data').disabled = busy;
+  $('#refresh-data').disabled = busy || dataDesk.refreshing;
   $('#export-csv').disabled = busy || !state.ready;
 }
 
@@ -142,6 +146,7 @@ function renderActiveFilters() {
   const chips = [];
   if (state.filters.position) chips.push(state.filters.position);
   if (state.filters.team) chips.push(state.filters.team);
+  if (state.filters.availability) chips.push(`Availability: ${state.filters.availability}`);
   if (state.filters.max_price) chips.push(`Up to ${price(state.filters.max_price)}`);
   if (Number(state.filters.min_minutes) > 0) chips.push(`${number.format(state.filters.min_minutes)}+ minutes`);
   $('#active-filters').innerHTML = chips.map((chip) => `<span class="filter-chip">${escape(chip)}</span>`).join('');
@@ -187,7 +192,7 @@ function renderTable() {
     const noId = player.player_id == null;
     return `<tr class="${selected ? 'selected' : ''}">
       <td class="save-cell"><button class="star-button ${saved ? 'saved' : ''}" data-action="save" data-player="${player.player_id}" type="button" aria-label="${saved ? 'Remove' : 'Save'} ${escape(player.name)} ${saved ? 'from' : 'to'} shortlist" aria-pressed="${saved}" ${noId ? 'disabled title="This record has no player ID"' : ''}>${icon('star')}</button></td>
-      <td class="player-cell"><button class="player-link" data-action="detail" data-player="${player.player_id}" data-name="${escape(player.name)}" type="button">${clubAvatar(player)}<span><span class="player-name">${escape(player.name)}</span><span class="player-club"><span class="mobile-position">${escape(player.position)} · </span>${escape(player.team_name || `Club ${player.team_id}`)}</span></span></button></td>
+      <td class="player-cell"><button class="player-link" data-action="detail" data-player="${player.player_id}" data-name="${escape(player.name)}" type="button">${clubAvatar(player)}<span><span class="player-name">${escape(player.name)}</span><span class="player-club"><span class="mobile-position">${escape(player.position)} · </span>${escape(player.team_name || `Club ${player.team_id}`)}</span>${availabilityMarkup(player, escape)}</span></button></td>
       <td><span class="position-badge ${player.position.toLowerCase()}">${escape(player.position)}</span></td>
       <td class="price-value">${price(player.price)}</td>
       <td><span class="points-value">${format(player.total_points)}</span><div class="points-track" aria-hidden="true"><span style="width:${Math.max(0, player.total_points) / maxPoints * 100}%"></span></div></td>
@@ -205,6 +210,7 @@ function renderTable() {
 }
 
 function renderNavigation() {
+  document.body.classList.toggle('research-mode', state.mode === 'research');
   $('#saved-nav-count').textContent = state.saved.size;
   $('#compare-nav-count').textContent = state.selected.length;
   $('#clear-saved').hidden = state.mode !== 'saved' || state.saved.size === 0;
@@ -251,6 +257,7 @@ function setMode(mode) {
   state.mode = mode;
   state.page = 1;
   renderNavigation();
+  if (mode === 'research') research.refreshStatus();
   if (state.ready) renderTable();
   syncUrl();
 }
@@ -261,6 +268,7 @@ async function loadPlayers() {
   const controller = new AbortController();
   state.controller = controller;
   const timeout = setTimeout(() => controller.abort(), 15000);
+  const previousFilters = state.filters;
   state.filters = readFilters();
   const params = new URLSearchParams({ limit: '1000' });
   for (const [key, value] of Object.entries(state.filters)) if (value) params.set(key, value);
@@ -277,14 +285,18 @@ async function loadPlayers() {
     if (result.count === 1000) warnings.push('This view loads up to 1,000 players. Refine your filters to narrow the results.');
     $('#filter-warnings').textContent = warnings.join(' ');
     $('#filter-warnings').hidden = warnings.length === 0;
-    $('#snapshot-status').classList.remove('error');
-    $('#snapshot-status span:last-child').textContent = 'Local snapshot';
     renderActiveFilters();
     renderNavigation();
     renderTable();
     syncUrl();
+    return true;
   } catch (error) {
     if (requestId !== state.requestId) return;
+    if (state.ready) {
+      state.filters = previousFilters;
+      toast('Could not reload players. Your previous results are still displayed.');
+      return false;
+    }
     state.ready = false;
     $('#result-count').textContent = '—';
     $('#snapshot-status').classList.add('error');
@@ -312,17 +324,28 @@ async function initialize() {
       const option = new Option(currentTeam, currentTeam, true, true);
       $('#team-filter').append(option);
     }
+    const loaded = await loadPlayers();
+    if (!loaded) return false;
+    state.dataset = dataset;
+    dataDesk.render(dataset);
     $('#dataset-players').textContent = number.format(dataset.player_count);
     $('#dataset-teams').textContent = number.format(dataset.team_count);
     $('#file-saved-label').textContent = `Player file saved ${date.format(new Date(dataset.players_file_saved_at))}`;
-    $('#snapshot-details').innerHTML = `<div><dt>Player file saved</dt><dd>${escape(date.format(new Date(dataset.players_file_saved_at)))}</dd></div><div><dt>Fixture file saved</dt><dd>${escape(date.format(new Date(dataset.fixtures_file_saved_at)))}</dd></div><div><dt>Times displayed in</dt><dd>${escape(Intl.DateTimeFormat().resolvedOptions().timeZone)}</dd></div>`;
-    await loadPlayers();
+    $('#snapshot-details').innerHTML = `<div><dt>Fetched from FPL</dt><dd>${escape(formatDate(dataset.fetched_at))}</dd></div><div><dt>Player file saved</dt><dd>${escape(formatDate(dataset.players_file_saved_at))}</dd></div><div><dt>Fixture file saved</dt><dd>${escape(formatDate(dataset.fixtures_file_saved_at))}</dd></div><div><dt>Times displayed in</dt><dd>${escape(Intl.DateTimeFormat().resolvedOptions().timeZone)}</dd></div>`;
+    return true;
   } catch (error) {
+    if (state.ready) {
+      toast('Could not reload the snapshot. Your previous results are still displayed.');
+      setBusy(false);
+      return false;
+    }
     state.ready = false;
+    dataDesk.unavailable();
     $('#snapshot-status').classList.add('error');
     $('#snapshot-status span:last-child').textContent = 'Data unavailable';
     showTableState('A pause in play.', error.name === 'AbortError' ? 'Loading took too long. Please try again.' : error.message, { retry: true });
     setBusy(false);
+    return false;
   } finally { clearTimeout(timeout); }
 }
 
@@ -337,8 +360,13 @@ function playerDetail(player) {
     <div class="player-stat-grid">${[
       ['PRICE', price(player.price)], ['TOTAL POINTS', format(player.total_points)], ['MINUTES', format(player.minutes)],
       ['PTS / £m', format(player.points_per_million, 2)], ['PTS / 90', format(player.points_per_90, 2)], ['GOALS / ASSISTS', `${format(player.goals)} / ${format(player.assists)}`],
+      ['FPL FORM', format(player.form, 1)], ['POINTS / GAME', format(player.points_per_game, 1)],
+      ['EXPECTED GOALS', format(player.expected_goals, 2)], ['EXPECTED ASSISTS', format(player.expected_assists, 2)],
+      ['xGI / 90', format(player.expected_involvements_per_90, 2)], ['STARTS', format(player.starts)],
     ].map(([label, value]) => `<div class="player-stat"><span>${label}</span><strong>${value}</strong></div>`).join('')}</div>
-    <div class="player-next-fixture">NEXT OPPONENT<strong>${escape(player.next_opponent || 'No known upcoming opponent')}</strong></div>
+    <section class="player-availability" aria-label="Availability"><div class="player-availability-top">${availabilityMarkup(player, escape)}<span class="playing-chance">FPL next-round playing chance: ${player.chance_of_playing_next_round == null ? 'Unknown' : `${player.chance_of_playing_next_round}%`}</span></div><p>${escape(player.news || 'No FPL availability note in this snapshot.')}</p><small>Note updated: ${escape(formatDate(player.news_added))}. This reflects the saved FPL report.</small></section>
+    <h3 class="fixture-heading">Next three fixtures</h3>${fixturesMarkup(player.upcoming_fixtures, escape)}
+    <h3 class="fixture-heading">Five-gameweek outlook</h3><div id="player-outlook" role="status">Loading gameweek schedule…</div>
     <button id="detail-compare" class="primary-button" type="button" ${player.player_id == null ? 'disabled' : ''}>${icon('compare')}${state.selected.includes(player.player_id) ? 'Remove from comparison' : 'Add to comparison'}</button>
     <button id="detail-research" class="text-button player-research" type="button">${icon('search')}Find saved news for this player${icon('arrow')}</button>
     <p class="comparison-footnote">Observed statistics from your saved files. Points per 90 can be misleading with a small minutes sample.</p>`;
@@ -356,6 +384,19 @@ function playerDetail(player) {
     research.search(`Any updates on ${player.name}?`);
   });
   showDialog($('#player-dialog'));
+  loadOutlook(player);
+}
+
+async function loadOutlook(player) {
+  const target = $('#player-outlook');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const result = await api(`/teams/${player.team_id}/outlook?horizon=5`, controller.signal);
+    if (!target?.isConnected) return;
+    target.innerHTML = result.gameweeks.length ? `<div class="outlook-grid">${result.gameweeks.map((week) => `<div class="outlook-week ${week.kind}"><strong>GW ${escape(week.event)}</strong><span>${week.kind === 'blank' ? 'Blank gameweek' : week.fixtures.map((fixture) => `${escape(fixture.opponent_name || `Club ${fixture.opponent_id}`)} (${fixture.is_home ? 'H' : 'A'})`).join('<br>')}</span>${week.kind === 'double' ? '<span>Double gameweek</span>' : ''}</div>`).join('')}</div>` : escape(result.warnings.join(' '));
+  } catch { if (target?.isConnected) target.textContent = 'Gameweek schedule unavailable. You can still inspect the next fixtures above.'; }
+  finally { clearTimeout(timeout); }
 }
 
 async function openComparison() {
@@ -375,10 +416,15 @@ async function openComparison() {
     const metrics = [
       ['Price', 'price', 1, true], ['Total points', 'total_points', 0, false], ['Minutes played', 'minutes', 0, false],
       ['Goals', 'goals', 0, false], ['Assists', 'assists', 0, false],
+      ['FPL form', 'form', 1, false], ['Points per game', 'points_per_game', 1, false],
+      ['Expected goals', 'expected_goals', 2, false], ['Expected assists', 'expected_assists', 2, false],
+      ['xGI per 90', 'expected_involvements_per_90', 2, false],
       ['Points per £m', 'points_per_million', 2, false], ['Points per 90', 'points_per_90', 2, false],
     ];
     $('#comparison-content').innerHTML = `<div class="comparison-players">${[first, second].map((player) => `<div class="comparison-player">${icon('shirt', 'shirt-icon')}<span class="position-badge ${player.position.toLowerCase()}">${escape(player.position)}</span><h3>${escape(player.name)}</h3><p>${escape(player.team_name || `Club ${player.team_id}`)}</p></div>`).join('')}</div>
       <div class="comparison-label">OBSERVED PERFORMANCE</div>
+      <div class="comparison-row"><span class="metric-value">${escape(availabilityLabel(first))}</span><span class="metric-label">Availability</span><span class="metric-value">${escape(availabilityLabel(second))}</span></div>
+      <div class="comparison-row"><span class="metric-value">${first.chance_of_playing_next_round == null ? 'Unknown' : `${first.chance_of_playing_next_round}%`}</span><span class="metric-label">FPL next-round playing chance</span><span class="metric-value">${second.chance_of_playing_next_round == null ? 'Unknown' : `${second.chance_of_playing_next_round}%`}</span></div>
       ${metrics.map(([label, field, decimals, cheaper]) => {
         const a = first[field], b = second[field];
         const comparable = a != null && b != null && a !== b;
@@ -397,7 +443,7 @@ async function openComparison() {
 function exportCsv() {
   const players = visiblePlayers();
   if (!players.length) return;
-  const fields = ['player_id', 'name', 'team_name', 'position', 'price', 'total_points', 'minutes', 'goals', 'assists', 'points_per_million', 'points_per_90', 'next_opponent'];
+  const fields = ['player_id', 'name', 'team_name', 'position', 'price', 'total_points', 'minutes', 'goals', 'assists', 'points_per_million', 'points_per_90', 'next_opponent', 'status', 'chance_of_playing_next_round', 'news'];
   const cell = (value) => {
     let text = String(value ?? '');
     if (typeof value === 'string' && /^[=+\-@\t\r]/.test(text)) text = `'${text}`;
@@ -417,6 +463,7 @@ function resetFilters() {
   $('#team-filter').value = '';
   $('#price-filter').value = $('#price-filter').max;
   $('#minutes-filter').value = '0';
+  $('#availability-filter').value = '';
   $('#sort-select').value = 'points';
   $('#player-search').value = '';
   state.position = '';
@@ -438,7 +485,7 @@ $('#filter-form').addEventListener('change', () => loadPlayers());
 $('#price-filter').addEventListener('input', updatePrice);
 $('#reset-filters').addEventListener('click', resetFilters);
 $('#sort-select').addEventListener('change', loadPlayers);
-$('#refresh-data').addEventListener('click', initialize);
+$('#refresh-data').addEventListener('click', () => dataDesk.refresh());
 $('#nav-explorer').addEventListener('click', () => setMode('all'));
 $('#nav-saved').addEventListener('click', () => setMode('saved'));
 $('#nav-compare').addEventListener('click', openComparison);
@@ -517,11 +564,13 @@ try {
 const initialPrice = Number(urlState.get('max_price'));
 if (urlState.has('max_price') && Number.isFinite(initialPrice)) $('#price-filter').value = Math.max(0, Math.min(20, initialPrice));
 if (['0', '450', '900', '1800'].includes(urlState.get('min_minutes'))) $('#minutes-filter').value = urlState.get('min_minutes');
-if (['points', 'price', 'points-per-million', 'points-per-90'].includes(urlState.get('sort_by'))) $('#sort-select').value = urlState.get('sort_by');
+if (['available', 'flagged', 'unknown'].includes(urlState.get('availability'))) $('#availability-filter').value = urlState.get('availability');
+if (['points', 'price', 'points-per-million', 'points-per-90', 'form', 'points-per-game', 'expected-involvements-per-90'].includes(urlState.get('sort_by'))) $('#sort-select').value = urlState.get('sort_by');
 $('#player-search').value = urlState.get('q') || '';
 updatePositionTabs();
 updatePrice();
 const research = setupResearch({ request: api, escape, onChange: syncUrl });
+const dataDesk = setupDataDesk({ escape, onRefresh: initialize });
 renderNavigation();
 initialize();
 if (state.mode === 'research' && $('#research-query').value.trim()) research.search();

@@ -1,5 +1,5 @@
-# copliot prompt templates
-prompts_Copilot/
+# Private Copilot templates and local Markdown notes
+prompts_Copilot/*
 *.md
 
 # Python bytecode and test/tool caches
@@ -15,6 +15,12 @@ htmlcov/
 # Local input data and PowerShell-generated cache
 data/local/
 Microsoft/
+/api.output.json
+
+# Local-only news collection code, tests and detailed source notes
+/src/fantasy_football_ai_analyst/_local/
+/tests/local_collectors/
+/docs/local/
 
 # Virtual environments and local environment files
 .venv/
@@ -38,3 +44,5 @@ dist/
 .DS_Store
 Thumbs.db
 .vscode
+
+.README.md

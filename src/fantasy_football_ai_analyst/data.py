@@ -118,6 +118,16 @@ def load_fixtures(file_path: str | Path) -> list[dict]:
                     f"Fixture record {record_number} in '{path}': "
                     f"'{field}' must be a positive integer."
                 )
+        for field in ("id", "event"):
+            value = fixture.get(field)
+            if value is not None and (type(value) is not int or value <= 0):
+                raise ValueError(f"Fixture record {record_number} in '{path}': '{field}' must be a positive integer or null.")
+        if fixture["team_h"] == fixture["team_a"]:
+            raise ValueError(f"Fixture record {record_number} in '{path}': home and away teams must differ.")
+        for field in ("team_h_difficulty", "team_a_difficulty"):
+            value = fixture.get(field)
+            if value is not None and (type(value) is not int or not 1 <= value <= 5):
+                raise ValueError(f"Fixture record {record_number} in '{path}': '{field}' must be 1-5 or null.")
         for field in ("started", "finished"):
             if field not in fixture or (
                 fixture[field] is not None and type(fixture[field]) is not bool
